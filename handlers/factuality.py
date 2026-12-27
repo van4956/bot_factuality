@@ -9,13 +9,14 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery
+from aiogram.types import CallbackQuery, Message
 from aiogram.utils.i18n import gettext as _
 from aiogram.utils.i18n import lazy_gettext as __
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from common.keyboard import get_callback_btns
 from common.locale import normalize_locale
+from common.population import edit_test_screen
 from database.orm_answers import CORRECT_ANSWERS as correct_answers
 from database.orm_answers import (
     orm_get_current_question,
@@ -44,7 +45,11 @@ QUESTION_4 = __("Вопрос 4:\n\nКакова сегодня ожидаема
 QUESTION_5 = __("Вопрос 5:\n\nСегодня в мире насчитывается 2 миллиарда детей в возрасте от 0 до 15 лет. Сколько детей, согласно прогнозу ООН, будет в мире в 2100 году?")
 QUESTION_6 = __("Вопрос 6:\n\nПо прогнозам ООН, к 2100 году население земного шара увеличится на 4 миллиарда человек. За счет чего это произойдет?")
 QUESTION_7 = __("Вопрос 7:\n\nКак за последние 100 лет изменилось количество смертей в год, вызванных стихийными бедствиями?")
-QUESTION_8 = __("Вопрос 8:\n\nСегодня население земного шара составляет около 7 миллиардов человек. Какая карта лучше всего показывает их распределение?\n\n<i>(Карта которая в описании бота ⬆️.\nКаждая фигурка обозначает 1 миллиард человек)</i>")
+QUESTION_8 = __(
+    "Вопрос 8:\n\n"
+    "На момент составления теста на Земле жило около 7 миллиардов "
+    "человек. Какая карта лучше всего показывает их распределение?"
+)
 QUESTION_9 = __("Вопрос 9:\n\nСколько годовалых детей в мире прививается сегодня от каких-либо болезней?")
 QUESTION_10 = __("Вопрос 10:\n\nВ среднем по миру к 30 годам мужчины тратят на учебу 10 лет своей жизни. Сколько лет тратят на учебу к тому же возрасту женщины?")
 QUESTION_11 = __("Вопрос 11:\n\nВ 1996 году тигры, гигантские панды и черные носороги вошли в список вымирающих видов. Сколько из этих трех видов сегодня находятся под угрозой исчезновения?")
@@ -151,10 +156,6 @@ questions_answers = {
 #         {'question7_1': __('1) Увеличилось более чем в два раза'),
 #          'question7_2': __('2) Осталось почти неизменным'),
 #          'question7_3': __('3) Уменьшилось более чем в два раза')}),
-#     8: (__("Вопрос 8:\n\nСегодня население земного шара составляет около 7 миллиардов человек. Какая карта лучше всего показывает их распределение?\n\n<i>(Карта которая в описании бота ⬆️.\nКаждая фигурка обозначает 1 миллиард человек)</i>"),
-#         {'question8_1': __('1) Карта I'),
-#          'question8_2': __('2) Карта II'),
-#          'question8_3': __('3) Карта III')}),
 #     9: (__("Вопрос 9:\n\nСколько годовалых детей в мире прививается сегодня от каких-либо болезней?"),
 #         {'question9_1': __('1) 20 процентов'),
 #          'question9_2': __('2) 50 процентов'),
@@ -176,6 +177,16 @@ questions_answers = {
 #          'question13_2': __('2) ...останется неизменной'),
 #          'question13_3': __('3) ...понизится')})
 # }
+
+async def _show_question(message: Message, number: int) -> Message:
+    """Показать текущий вопрос при старте, продолжении или после ответа."""
+    text, options = questions_answers[number]
+    markup = get_callback_btns(
+        btns={str(value): key for key, value in options.items()},
+        sizes=(1, 1, 1),
+    )
+    return await edit_test_screen(message, number, str(text), markup)
+
 
 # Обработчик инлайн-кнопки "Назад"
 @factuality_router.callback_query(F.data == 'back_to_main')
@@ -274,12 +285,9 @@ async def start_test_callback(
         )
         return
 
-    question_text = questions_answers[current_question][0]
-    question_answers = questions_answers[current_question][1]
-    new_message = await callback_query.message.edit_text(
-        text=str(question_text),
-        reply_markup=get_callback_btns(btns={str(v): k for k, v in question_answers.items()},
-                                       sizes=(1,1,1))) # type: ignore
+    new_message = await _show_question(
+        callback_query.message, current_question
+    )
     # Сохраняем новый message_id
     await state.update_data(
         last_message_id=new_message.message_id,
@@ -367,13 +375,8 @@ async def process_question(
         return
 
     if not saved.accepted:
-        question_text, question_answers = questions_answers[current_question]
-        new_message = await callback_query.message.edit_text(
-            text=str(question_text),
-            reply_markup=get_callback_btns(
-                btns={str(value): key for key, value in question_answers.items()},
-                sizes=(1, 1, 1),
-            ),
+        new_message = await _show_question(
+            callback_query.message, current_question
         )
         await state.update_data(
             last_message_id=new_message.message_id,
@@ -393,13 +396,8 @@ async def process_question(
     )
 
     if current_question <= 13:
-        question_text, question_answers = questions_answers[current_question]
-        new_message = await callback_query.message.edit_text(
-            text=str(question_text),
-            reply_markup=get_callback_btns(
-                btns={str(value): key for key, value in question_answers.items()},
-                sizes=(1, 1, 1),
-            ),
+        new_message = await _show_question(
+            callback_query.message, current_question
         )
         finished = False
     else:

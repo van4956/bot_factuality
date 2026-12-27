@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from common.comands import PRIVATE_COMMANDS
 from common.locale import SUPPORTED_LOCALES, normalize_locale
+from common.population import maps_as_text
 from database.models import Base
 from database.orm_answers import (
     CORRECT_ANSWERS,
@@ -34,7 +35,7 @@ from database.orm_answers import (
     orm_save_answer,
 )
 from database.orm_users import orm_get_locale, orm_register_user
-from handlers import factuality, other, start
+from handlers import correct_answer, factuality, other, start
 from handlers.correct_answer import answer_options, correct_answers
 from handlers.factuality import questions_answers
 from handlers.inline import handle_inline_query
@@ -470,6 +471,152 @@ class LanguageFlowTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await orm_get_locale(session, 123), "uk")
         finally:
             await bot.session.close()
+
+    def _assert_answer_buttons(
+        self, params: dict[str, Any], number: int
+    ) -> None:
+        """Проверить три исходные кнопки ответа без дополнительных действий."""
+        rows = params["reply_markup"].inline_keyboard
+        options = questions_answers[number][1]
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(
+            [
+                [(button.callback_data, button.text) for button in row]
+                for row in rows
+            ],
+            [[(key, str(value))] for key, value in options.items()],
+        )
+
+    async def test_question_maps(self) -> None:
+        """Показать локализованное фото только на восьмом вопросе."""
+        edit = self.callback.message.edit_text
+        for locale in LOCALES:
+            with (
+                self.subTest(locale=locale),
+                self.i18n.context(),
+                self.i18n.use_locale(locale),
+            ):
+                map_file = ROOT / "assets" / f"population_maps_{locale}.png"
+                self.assertTrue(map_file.is_file())
+                for number in (7, 8, 9):
+                    await factuality._show_question(
+                        self.callback.message, number
+                    )
+                    params = edit.call_args.kwargs
+                    self._assert_answer_buttons(params, number)
+                    if number != 8:
+                        self.assertNotIn("rich_message", params)
+                        continue
+                    blocks = params["rich_message"].blocks
+                    self.assertEqual(len(blocks), 3)
+                    self.assertEqual(
+                        [blocks[0].text, blocks[1].text],
+                        str(questions_answers[8][0]).split("\n\n"),
+                    )
+                    self.assertEqual(blocks[2].photo.media.path, map_file)
+                    self.assertIsNone(blocks[2].photo.caption)
+
+    def _assert_map_review(self, params: dict[str, Any], locale: str) -> None:
+        """Проверить фото перед ответами и объяснением в разборе."""
+        blocks = params["rich_message"].blocks
+        self.assertEqual(len(blocks), 5)
+        self.assertEqual(
+            blocks[2].photo.media.path,
+            ROOT / "assets" / f"population_maps_{locale}.png",
+        )
+        review = str(correct_answers[8]).format(
+            user_answer=str(answer_options[8][CORRECT_ANSWERS[8]])
+        )
+        self.assertEqual(
+            f"{blocks[0].text}\n\n{blocks[1].text}\n\n"
+            f"{blocks[3].text}\n\n<i>{blocks[4].text.text}</i>",
+            review,
+        )
+        self.assertEqual(
+            [
+                [button.callback_data for button in row]
+                for row in params["reply_markup"].inline_keyboard
+            ],
+            [["repeat_back", "repeat_next"], ["back_to_main"]],
+        )
+
+    async def test_maps_on_continue_and_review(self) -> None:
+        """Проверить возобновление, повторный клик и листание разбора."""
+        message = self.callback.message
+        message.message_id = 456
+        edit = message.edit_text
+        async with self.sessions() as session:
+            with self.i18n.context():
+                for number in range(1, 8):
+                    await orm_save_answer(
+                        session, 123, number, CORRECT_ANSWERS[number], 1.0,
+                        CORRECT_ANSWERS,
+                    )
+                await factuality.start_test_callback(
+                    self.callback, self.state, session
+                )
+                self.assertIn("rich_message", edit.call_args.kwargs)
+                self.callback.data = "question7_1"
+                await factuality.process_question(
+                    self.callback, self.state, session
+                )
+                self.assertIn("rich_message", edit.call_args.kwargs)
+                self.assertEqual(
+                    await orm_get_progress(session, 123), (8, None)
+                )
+                for number in range(8, 14):
+                    answer = CORRECT_ANSWERS[number]
+                    self.callback.data = f"question{number}_{answer}"
+                    await factuality.process_question(
+                        self.callback, self.state, session
+                    )
+                    self.assertNotIn("rich_message", edit.call_args.kwargs)
+                self.assertEqual(
+                    await orm_get_progress(session, 123), (14, 13)
+                )
+            steps = (("next", 8), ("next", 9), ("back", 8), ("back", 7))
+            for locale in LOCALES:
+                with (
+                    self.subTest(locale=locale),
+                    self.i18n.context(),
+                    self.i18n.use_locale(locale),
+                ):
+                    await self.state.update_data(correct_answers_num=7)
+                    for step, number in steps:
+                        self.callback.data = f"repeat_{step}"
+                        await correct_answer.correct_answers_repeat(
+                            self.callback, self.state, session
+                        )
+                        params = edit.call_args.kwargs
+                        self.assertEqual("rich_message" in params, number == 8)
+                        if number == 8:
+                            self._assert_map_review(params, locale)
+                        data = await self.state.get_data()
+                        self.assertEqual(data["last_message_id"], 456)
+
+    async def test_map_text_fallback(self) -> None:
+        """При отказе Telegram показать распределения и три кнопки ответа."""
+        message = self.callback.message
+        for locale in LOCALES:
+            with (
+                self.subTest(locale=locale),
+                self.i18n.context(),
+                self.i18n.use_locale(locale),
+            ):
+                message.edit_text.side_effect = [
+                    TelegramBadRequest(
+                        method=EditMessageText(
+                            chat_id=123, message_id=456, text="test"
+                        ),
+                        message="Bad Request: unsupported content",
+                    ),
+                    message,
+                ]
+                await factuality._show_question(message, 8)
+                params = message.edit_text.call_args.kwargs
+                self.assertNotIn("rich_message", params)
+                self.assertIn(maps_as_text(), params["text"])
+                self._assert_answer_buttons(params, 8)
 
     async def test_repeated_selection(self) -> None:
         """Повторный выбор языка не вызывает ошибку неизменённого сообщения."""
